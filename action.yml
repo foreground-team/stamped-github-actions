@@ -1,0 +1,193 @@
+name: 'Stamp Delivery'
+description: >
+  Encrypt your repository, upload the payload to Stamped, and receive a legally
+  qualified RFC 3161 eIDAS timestamp anchoring the delivery to a certified time.
+  Your source code is encrypted client-side and never transmitted in plaintext.
+author: 'foreground-team'
+
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Inputs
+# ─────────────────────────────────────────────────────────────────────────────
+
+inputs:
+  token:
+    description: >
+      Stamped API token with contributor role or above on the registry.
+      Store as a GitHub Actions secret named STAMPED_TOKEN.
+    required: true
+
+  registry-id:
+    description: >
+      UUID of the Stamped registry that will own this release.
+      Store as a GitHub Actions secret named STAMPED_REGISTRY_ID.
+    required: true
+
+  encryption-key:
+    description: >
+      AES-256-GCM encryption key used to encrypt the repository archive.
+      Generate once with: openssl rand -base64 32
+      Store as a GitHub Actions secret named STAMPED_ENCRYPTION_KEY.
+      This key never leaves your infrastructure — Stamped only receives the
+      SHA-256 hash of the encrypted payload.
+    required: true
+
+  api-url:
+    description: >
+      Base URL of the Stamped API. Override only when self-hosting or testing
+      against a staging environment.
+    required: false
+    default: 'https://api.stamped.so'
+
+  pbkdf2-iterations:
+    description: >
+      Number of PBKDF2 iterations used when deriving the AES key from the
+      encryption key passphrase. Higher values increase brute-force resistance.
+      Must match the value used when decrypting.
+    required: false
+    default: '100000'
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Outputs
+# ─────────────────────────────────────────────────────────────────────────────
+
+outputs:
+  release-id:
+    description: 'UUID of the sealed release row in Stamped.'
+    value: ${{ steps.finalize-release.outputs.release-id }}
+
+  signing-time:
+    description: >
+      RFC 3161 certified signing time as an ISO 8601 string.
+      This is the authoritative, legally qualified delivery timestamp.
+    value: ${{ steps.finalize-release.outputs.signing-time }}
+
+  verify-url:
+    description: >
+      Public URL to verify the delivery proof independently.
+      Share this URL with your client as proof of delivery date and integrity.
+    value: ${{ steps.finalize-release.outputs.verify-url }}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Steps
+# ─────────────────────────────────────────────────────────────────────────────
+
+runs:
+  using: 'composite'
+  steps:
+
+    - name: Archive repository
+      shell: bash
+      run: |
+        git archive HEAD --format=zip --output=source.zip
+        echo "Repository archived: $(du -sh source.zip | cut -f1)"
+
+    - name: Encrypt payload
+      shell: bash
+      env:
+        STAMPED_ENCRYPTION_KEY: ${{ inputs.encryption-key }}
+        PBKDF2_ITERATIONS: ${{ inputs.pbkdf2-iterations }}
+      run: |
+        openssl enc -aes-256-gcm \
+          -pbkdf2 \
+          -iter "$PBKDF2_ITERATIONS" \
+          -pass env:STAMPED_ENCRYPTION_KEY \
+          -in  source.zip \
+          -out payload.enc
+
+        PAYLOAD_SHA256_BASE64=$(openssl dgst -sha256 -binary payload.enc | base64 -w 0)
+        PAYLOAD_SIZE_BYTES=$(wc -c < payload.enc | tr -d ' ')
+
+        echo "PAYLOAD_SHA256_BASE64=$PAYLOAD_SHA256_BASE64" >> "$GITHUB_ENV"
+        echo "PAYLOAD_SIZE_BYTES=$PAYLOAD_SIZE_BYTES"        >> "$GITHUB_ENV"
+
+        echo "Payload encrypted: ${PAYLOAD_SIZE_BYTES} bytes"
+        echo "SHA-256 (base64):  ${PAYLOAD_SHA256_BASE64}"
+
+    - name: Initialize release
+      id: initialize-release
+      shell: bash
+      env:
+        STAMPED_TOKEN: ${{ inputs.token }}
+        STAMPED_REGISTRY_ID: ${{ inputs.registry-id }}
+        STAMPED_API_URL: ${{ inputs.api-url }}
+      run: |
+        RESPONSE=$(curl --silent --fail-with-body \
+          --header "Authorization: Bearer $STAMPED_TOKEN" \
+          --header "Content-Type: application/json" \
+          --data "{\"sha256_base64\":\"$PAYLOAD_SHA256_BASE64\",\"size_bytes\":$PAYLOAD_SIZE_BYTES}" \
+          "$STAMPED_API_URL/v1/registries/$STAMPED_REGISTRY_ID/releases")
+
+        RELEASE_ID=$(echo "$RESPONSE" | jq --raw-output .release_id)
+        UPLOAD_URL=$(echo "$RESPONSE" | jq --raw-output .upload_url)
+
+        if [ "$RELEASE_ID" = "null" ] || [ -z "$RELEASE_ID" ]; then
+          echo "Failed to initialize release. API response:"
+          echo "$RESPONSE"
+          exit 1
+        fi
+
+        echo "STAMPED_RELEASE_ID=$RELEASE_ID" >> "$GITHUB_ENV"
+        echo "STAMPED_UPLOAD_URL=$UPLOAD_URL"  >> "$GITHUB_ENV"
+        echo "Release initialized: $RELEASE_ID"
+
+    - name: Upload encrypted payload
+      shell: bash
+      run: |
+        HTTP_STATUS=$(curl --silent --output /dev/null --write-out "%{http_code}" \
+          --request PUT \
+          --header "x-amz-checksum-sha256: $PAYLOAD_SHA256_BASE64" \
+          --header "Content-Type: application/octet-stream" \
+          --data-binary @payload.enc \
+          "$STAMPED_UPLOAD_URL")
+
+        if [ "$HTTP_STATUS" != "200" ]; then
+          echo "Upload failed with HTTP $HTTP_STATUS"
+          exit 1
+        fi
+
+        echo "Payload uploaded successfully (HTTP $HTTP_STATUS)"
+
+    - name: Finalize and timestamp release
+      id: finalize-release
+      shell: bash
+      env:
+        STAMPED_TOKEN: ${{ inputs.token }}
+        STAMPED_REGISTRY_ID: ${{ inputs.registry-id }}
+        STAMPED_API_URL: ${{ inputs.api-url }}
+      run: |
+        RESPONSE=$(curl --silent --fail-with-body \
+          --request POST \
+          --header "Authorization: Bearer $STAMPED_TOKEN" \
+          --header "Content-Type: application/json" \
+          "$STAMPED_API_URL/v1/registries/$STAMPED_REGISTRY_ID/releases/$STAMPED_RELEASE_ID/finalize")
+
+        RELEASE_ID_OUT=$(echo "$RESPONSE" | jq --raw-output .release_id)
+        SIGNING_TIME=$(echo "$RESPONSE"   | jq --raw-output .signing_time)
+        VERIFY_URL=$(echo "$RESPONSE"     | jq --raw-output .verify_url)
+
+        if [ "$SIGNING_TIME" = "null" ] || [ -z "$SIGNING_TIME" ]; then
+          echo "Finalize failed. API response:"
+          echo "$RESPONSE"
+          exit 1
+        fi
+
+        echo "release-id=$RELEASE_ID_OUT" >> "$GITHUB_OUTPUT"
+        echo "signing-time=$SIGNING_TIME" >> "$GITHUB_OUTPUT"
+        echo "verify-url=$VERIFY_URL"     >> "$GITHUB_OUTPUT"
+
+        echo ""
+        echo "✅ Delivery stamped"
+        echo "   Release ID:   $RELEASE_ID_OUT"
+        echo "   Signing time: $SIGNING_TIME"
+        echo "   Verify URL:   $VERIFY_URL"
+
+    - name: Clean up local artifacts
+      if: always()
+      shell: bash
+      run: |
+        rm -f source.zip payload.enc
+        echo "Local artifacts removed."
