@@ -169,18 +169,28 @@ runs:
         STAMPED_REGISTRY_ID: ${{ inputs.registry-id }}
         STAMPED_API_URL: ${{ inputs.api-url }}
       run: |
-        RESPONSE=$(curl --silent --fail-with-body \
+        RESPONSE=$(curl --silent \
           --request POST \
           --header "Authorization: Bearer $STAMPED_TOKEN" \
           --header "Content-Type: application/json" \
+          --write-out "\nHTTP_STATUS:%{http_code}" \
           "$STAMPED_API_URL/v1/registries/$STAMPED_REGISTRY_ID/releases/$STAMPED_RELEASE_ID/finalize")
 
-        RELEASE_ID_OUT=$(echo "$RESPONSE" | jq --raw-output .release_id)
-        SIGNING_TIME=$(echo "$RESPONSE"   | jq --raw-output .signing_time)
-        VERIFY_URL=$(echo "$RESPONSE"     | jq --raw-output .verify_url)
+        HTTP_STATUS=$(echo "$RESPONSE" | grep "HTTP_STATUS:" | cut -d: -f2)
+        BODY=$(echo "$RESPONSE" | grep -v "HTTP_STATUS:")
+
+        if [ "$HTTP_STATUS" != "200" ]; then
+          echo "Finalize failed — HTTP $HTTP_STATUS"
+          echo "API response: $BODY"
+          exit 1
+        fi
+
+        RELEASE_ID_OUT=$(echo "$BODY" | jq --raw-output .release_id)
+        SIGNING_TIME=$(echo "$BODY"   | jq --raw-output .signing_time)
+        VERIFY_URL=$(echo "$BODY"     | jq --raw-output .verify_url)
 
         if [ "$SIGNING_TIME" = "null" ] || [ -z "$SIGNING_TIME" ]; then
-          echo "API response: $RESPONSE"
+          echo "API response: $BODY"
           exit 1
         fi
 
