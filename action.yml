@@ -143,14 +143,18 @@ runs:
     - name: Upload payload to S3
       shell: bash
       run: |
-        HTTP_STATUS=$(curl --silent --output /dev/null --write-out "%{http_code}" \
+        S3_RESPONSE=$(curl --silent --write-out "\nHTTP_STATUS:%{http_code}" \
           --request PUT \
           --header "x-amz-checksum-sha256: $PAYLOAD_SHA256_BASE64" \
           --data-binary @payload.enc \
           "$STAMPED_UPLOAD_URL")
 
+        HTTP_STATUS=$(echo "$S3_RESPONSE" | grep "HTTP_STATUS:" | cut -d: -f2)
+        S3_BODY=$(echo "$S3_RESPONSE" | grep -v "HTTP_STATUS:")
+
         if [ "$HTTP_STATUS" != "200" ]; then
           echo "Upload failed — HTTP $HTTP_STATUS"
+          echo "S3 error: $S3_BODY"
           exit 1
         fi
 
