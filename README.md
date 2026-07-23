@@ -56,7 +56,7 @@ jobs:
 | `token` | ✅ | — | Stamped API token (contributor role or above) |
 | `registry-id` | ✅ | — | Registry UUID |
 | `encryption-key` | ✅ | — | AES-256-GCM passphrase — never transmitted to Stamped |
-| `api-url` | — | `https://api.stamped.so` | Override for staging or self-hosted |
+| `api-url` | — | `https://stamped.foreground.team` | Override for staging or self-hosted |
 | `pbkdf2-iterations` | — | `100000` | PBKDF2 iteration count for key derivation — must match when decrypting |
 
 > **Cipher:** AES-256-CBC with PBKDF2 key derivation. GCM (`-aes-256-gcm`) was removed from `openssl enc` in OpenSSL 3.x (Ubuntu 22.04+). Payload integrity is guaranteed by Stamped's SHA-256 checksum verification at upload and finalize.

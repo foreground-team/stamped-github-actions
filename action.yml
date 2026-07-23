@@ -28,7 +28,7 @@ inputs:
 
   encryption-key:
     description: >
-      AES-256-GCM encryption key used to encrypt the repository archive.
+      AES-256-CBC encryption key used to encrypt the repository archive.
       Generate once with: openssl rand -base64 32
       Store as a GitHub Actions secret named STAMPED_ENCRYPTION_KEY.
       This key never leaves your infrastructure — Stamped only receives the
@@ -40,7 +40,7 @@ inputs:
       Base URL of the Stamped API. Override only when self-hosting or testing
       against a staging environment.
     required: false
-    default: 'https://api.stamped.so'
+    default: 'https://stamped.foreground.team'
 
   pbkdf2-iterations:
     description: >
@@ -79,12 +79,14 @@ runs:
   using: 'composite'
   steps:
 
+    # ── Step 1: Archive ────────────────────────────────────────────────────────
     - name: Archive repository
       shell: bash
       run: |
         git archive HEAD --format=zip --output=source.zip
         echo "Repository archived: $(du -sh source.zip | cut -f1)"
 
+    # ── Step 2: Encrypt ────────────────────────────────────────────────────────
     - name: Encrypt payload
       shell: bash
       env:
@@ -97,16 +99,20 @@ runs:
           -pass env:STAMPED_ENCRYPTION_KEY \
           -in  source.zip \
           -out payload.enc
+        echo "Encrypted: $(du -sh payload.enc | cut -f1)"
 
+    # ── Step 3: Checksum ───────────────────────────────────────────────────────
+    - name: Compute payload checksum
+      shell: bash
+      run: |
         PAYLOAD_SHA256_BASE64=$(openssl dgst -sha256 -binary payload.enc | base64 -w 0)
         PAYLOAD_SIZE_BYTES=$(wc -c < payload.enc | tr -d ' ')
-
         echo "PAYLOAD_SHA256_BASE64=$PAYLOAD_SHA256_BASE64" >> "$GITHUB_ENV"
         echo "PAYLOAD_SIZE_BYTES=$PAYLOAD_SIZE_BYTES"        >> "$GITHUB_ENV"
+        echo "SHA-256 (base64): $PAYLOAD_SHA256_BASE64"
+        echo "Size:             $PAYLOAD_SIZE_BYTES bytes"
 
-        echo "Payload encrypted: ${PAYLOAD_SIZE_BYTES} bytes"
-        echo "SHA-256 (base64):  ${PAYLOAD_SHA256_BASE64}"
-
+    # ── Step 4: Init ──────────────────────────────────────────────────────────
     - name: Initialize release
       id: initialize-release
       shell: bash
@@ -122,19 +128,19 @@ runs:
           "$STAMPED_API_URL/v1/registries/$STAMPED_REGISTRY_ID/releases")
 
         RELEASE_ID=$(echo "$RESPONSE" | jq --raw-output .release_id)
-        UPLOAD_URL=$(echo "$RESPONSE" | jq --raw-output .upload_url)
+        UPLOAD_URL=$(echo "$RESPONSE"  | jq --raw-output .upload_url)
 
         if [ "$RELEASE_ID" = "null" ] || [ -z "$RELEASE_ID" ]; then
-          echo "Failed to initialize release. API response:"
-          echo "$RESPONSE"
+          echo "API response: $RESPONSE"
           exit 1
         fi
 
         echo "STAMPED_RELEASE_ID=$RELEASE_ID" >> "$GITHUB_ENV"
         echo "STAMPED_UPLOAD_URL=$UPLOAD_URL"  >> "$GITHUB_ENV"
-        echo "Release initialized: $RELEASE_ID"
+        echo "Release ID: $RELEASE_ID"
 
-    - name: Upload encrypted payload
+    # ── Step 5: Upload ────────────────────────────────────────────────────────
+    - name: Upload payload to S3
       shell: bash
       run: |
         HTTP_STATUS=$(curl --silent --output /dev/null --write-out "%{http_code}" \
@@ -145,13 +151,14 @@ runs:
           "$STAMPED_UPLOAD_URL")
 
         if [ "$HTTP_STATUS" != "200" ]; then
-          echo "Upload failed with HTTP $HTTP_STATUS"
+          echo "Upload failed — HTTP $HTTP_STATUS"
           exit 1
         fi
 
-        echo "Payload uploaded successfully (HTTP $HTTP_STATUS)"
+        echo "Upload accepted (HTTP $HTTP_STATUS)"
 
-    - name: Finalize and timestamp release
+    # ── Step 6: Finalize ──────────────────────────────────────────────────────
+    - name: Finalize release
       id: finalize-release
       shell: bash
       env:
@@ -170,8 +177,7 @@ runs:
         VERIFY_URL=$(echo "$RESPONSE"     | jq --raw-output .verify_url)
 
         if [ "$SIGNING_TIME" = "null" ] || [ -z "$SIGNING_TIME" ]; then
-          echo "Finalize failed. API response:"
-          echo "$RESPONSE"
+          echo "API response: $RESPONSE"
           exit 1
         fi
 
@@ -179,12 +185,21 @@ runs:
         echo "signing-time=$SIGNING_TIME" >> "$GITHUB_OUTPUT"
         echo "verify-url=$VERIFY_URL"     >> "$GITHUB_OUTPUT"
 
+        echo "Signing time: $SIGNING_TIME"
+        echo "Verify URL:   $VERIFY_URL"
+
+    # ── Step 7: Summary ───────────────────────────────────────────────────────
+    - name: Print delivery proof
+      if: success()
+      shell: bash
+      run: |
         echo ""
         echo "✅ Delivery stamped"
-        echo "   Release ID:   $RELEASE_ID_OUT"
-        echo "   Signing time: $SIGNING_TIME"
-        echo "   Verify URL:   $VERIFY_URL"
+        echo "   Release:      ${{ steps.finalize-release.outputs.release-id }}"
+        echo "   Signing time: ${{ steps.finalize-release.outputs.signing-time }}"
+        echo "   Verify URL:   ${{ steps.finalize-release.outputs.verify-url }}"
 
+    # ── Step 8: Cleanup ───────────────────────────────────────────────────────
     - name: Clean up local artifacts
       if: always()
       shell: bash
