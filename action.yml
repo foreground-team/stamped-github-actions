@@ -146,7 +146,6 @@ runs:
         HTTP_STATUS=$(curl --silent --output /dev/null --write-out "%{http_code}" \
           --request PUT \
           --header "x-amz-checksum-sha256: $PAYLOAD_SHA256_BASE64" \
-          --header "Content-Type: application/octet-stream" \
           --data-binary @payload.enc \
           "$STAMPED_UPLOAD_URL")
 
