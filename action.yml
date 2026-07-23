@@ -91,7 +91,7 @@ runs:
         STAMPED_ENCRYPTION_KEY: ${{ inputs.encryption-key }}
         PBKDF2_ITERATIONS: ${{ inputs.pbkdf2-iterations }}
       run: |
-        openssl enc -aes-256-gcm \
+        openssl enc -aes-256-cbc \
           -pbkdf2 \
           -iter "$PBKDF2_ITERATIONS" \
           -pass env:STAMPED_ENCRYPTION_KEY \
